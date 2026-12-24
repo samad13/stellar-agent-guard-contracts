@@ -172,11 +172,11 @@
 //! # Helper Contracts
 //!
 //! - `MockAsset` plays a Stellar Asset Contract: `transfer(from, to, amount)`
-//!   and `transfer_from(from, spender, to, amount)` both do
-//!   `from.require_auth()`, so authorizing a transfer from the guard routes
-//!   through the guard's `__check_auth` with the real context shape (the
-//!   four-argument form lets the host build the `transfer_from` arg list —
-//!   issue #370).
+//!   and `transfer_from(spender, from, to, amount)` call `require_auth()` on the
+//!   authorizing party (`from` for `transfer`, `spender` for `transfer_from`),
+//!   so authorizing a transfer from the guard routes through the guard's
+//!   `__check_auth` with the real context shape (the four-argument form lets
+//!   the host build the `transfer_from` arg list — issue #370).
 //! - `MockAdmin` is a trivial custom account (`Signature = ()`, always
 //!   approves) so admin calls can be enforced in the same env without key
 //!   material.
@@ -538,27 +538,24 @@ impl MockAsset {
             .publish((Symbol::new(&env, "transfer_ok"),), (to, amount));
     }
 
-    /// SAC-shaped `transfer_from(from, spender, to, amount)` (issue #370):
-    /// requires auth from `from` — the account that owns the funds — then moves
-    /// `amount` from `from` to `to`, failing on insufficient funds.
+    /// SAC-shaped `transfer_from(spender, from, to, amount)` (SEP-41, issue #370):
+    /// requires auth from `spender` — the allowance spender authorized by the
+    /// guard — then moves `amount` from `from` to `to`, failing on insufficient
+    /// funds.
     ///
-    /// The fourth argument is what matters for policy coverage: the guard reads
-    /// the recipient from args[2] and the amount from args[3] (SPEC §6.2), so a
-    /// host-routed `transfer_from` is the only way to exercise those offsets
-    /// against an argument list the *host* built. Allowance accounting is
-    /// irrelevant to that parse and deliberately not modelled; `spender` is
-    /// carried as an argument only, never used as `from` for authorization.
+    /// The recipient and amount positions are what matter for policy coverage:
+    /// the guard reads the recipient from args[2] and the amount from args[3]
+    /// (SPEC §6.2), so a host-routed `transfer_from` is the only way to exercise
+    /// those offsets against an argument list the *host* built. Allowance
+    /// accounting is deliberately not modelled; authorization is taken from
+    /// `spender` alone.
     ///
     /// # Panics
     ///
     /// Panics if `amount <= 0`, if `from` has insufficient balance, or if the
     /// recipient balance overflows `i128`.
-    pub fn transfer_from(env: Env, from: Address, spender: Address, to: Address, amount: i128) {
-        from.require_auth();
-        // Allowance accounting is deliberately not modelled (see the doc
-        // comment): the binding exists so the ABI carries the real argument
-        // shape, and authorization is still taken from `from` alone.
-        let _ = spender;
+    pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
+        spender.require_auth();
         assert!(amount > 0, "non-positive transfer_from");
         let mut balances = mock_load_balances(&env);
         let sender_balance = balances.get(from.clone()).unwrap_or(0);
@@ -891,20 +888,20 @@ impl Harness {
         self.invocation(&self.asset, "transfer", args)
     }
 
-    /// Auth invocation for `MockAsset::transfer_from(from, spender, to, amount)`
-    /// (SPEC §6.2) — the host builds this four-argument list, so args[2] /
-    /// args[3] are the recipient / amount positions the guard actually parses
-    /// (issue #370).
+    /// Auth invocation for `MockAsset::transfer_from(spender, from, to, amount)`
+    /// (SEP-41, SPEC §6.2) — the host builds this four-argument list, so args[0]
+    /// is the spender and args[2] / args[3] are the recipient / amount positions
+    /// the guard actually parses (issue #370).
     fn transfer_from_invocation(
         &self,
-        from: &Address,
         spender: &Address,
+        from: &Address,
         to: &Address,
         amount: i128,
     ) -> SorobanAuthorizedInvocation {
         let args = std::vec![
-            from.clone().into_val(&self.env),
             spender.clone().into_val(&self.env),
+            from.clone().into_val(&self.env),
             to.clone().into_val(&self.env),
             amount.into_val(&self.env),
         ];
@@ -1144,25 +1141,29 @@ impl Harness {
         self.transfer_blocked_reason(to, amount);
     }
 
-    /// Signed `transfer_from` expected to be allowed, with the guard as both
-    /// `from` and spender (issue #10). The guard is deliberately not an
-    /// allowlisted recipient: a `transfer_from` that read args[1] as the
-    /// recipient would block here, so the #370 offset check still holds.
-    fn transfer_from(&mut self, to: &Address, amount: i128) {
-        let from = self.guard.clone();
+    /// Signed `transfer_from` expected to be allowed, with the guard as spender
+    /// (SEP-41, issue #10). `from` is the allowance holder; the guard is
+    /// deliberately not an allowlisted recipient: a `transfer_from` that read
+    /// args[0] as the recipient would block here, so the #370 offset check
+    /// still holds.
+    fn transfer_from(&mut self, from: &Address, to: &Address, amount: i128) {
         let spender = self.guard.clone();
-        let root = self.transfer_from_invocation(&from, &spender, to, amount);
+        let root = self.transfer_from_invocation(&spender, from, to, amount);
         let entry = self.guard_entry(&root);
         self.enforce(entry);
-        MockAssetClient::new(&self.env, &self.asset).transfer_from(&from, &spender, to, &amount);
+        MockAssetClient::new(&self.env, &self.asset).transfer_from(&spender, from, to, &amount);
     }
 
     /// Signed `transfer_from` expected to be blocked, returning the host log.
     /// The expected reason comes from the pre-flight `check` (the same
-    /// asset/recipient/amount decision path: both leading party positions are
-    /// bound to the guard, so only the recipient/amount positions differ in
-    /// what the guard scores).
-    fn transfer_from_blocked_reason(&mut self, to: &Address, amount: i128) -> std::string::String {
+    /// asset/recipient/amount decision path; the guard is the spender and the
+    /// holder is not what the guard scores).
+    fn transfer_from_blocked_reason(
+        &mut self,
+        from: &Address,
+        to: &Address,
+        amount: i128,
+    ) -> std::string::String {
         let expected =
             match PolicyEngineClient::new(&self.env, &self.guard).check(&self.asset, to, &amount) {
                 CheckResult::Blocked(reason) => GuardError::from_block_reason(&reason)
@@ -1174,14 +1175,12 @@ impl Harness {
                 }
             };
 
-        let from = self.guard.clone();
         let spender = self.guard.clone();
-        let root = self.transfer_from_invocation(&from, &spender, to, amount);
+        let root = self.transfer_from_invocation(&spender, from, to, amount);
         let entry = self.guard_entry(&root);
         self.enforce(entry);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            MockAssetClient::new(&self.env, &self.asset)
-                .transfer_from(&from, &spender, to, &amount);
+            MockAssetClient::new(&self.env, &self.asset).transfer_from(&spender, from, to, &amount);
         }));
         let log = match res {
             Err(payload) => panic_message(payload.as_ref()),
@@ -1640,18 +1639,19 @@ impl Harness {
         })
     }
 
-    /// Build a raw SAC `transfer_from` auth context with explicit parties.
+    /// Build a raw SAC `transfer_from` auth context in SEP-41 order
+    /// `(spender, from, to, amount)` with explicit parties.
     fn transfer_from_context(
         &self,
-        from: &Address,
         spender: &Address,
+        from: &Address,
         to: &Address,
         amount: i128,
     ) -> Context {
         let args = vec![
             &self.env,
-            from.clone().into_val(&self.env),
             spender.clone().into_val(&self.env),
+            from.clone().into_val(&self.env),
             to.clone().into_val(&self.env),
             amount.into_val(&self.env),
         ];
@@ -2849,25 +2849,33 @@ fn empty_assets_policy_is_recoverable_by_adding_an_asset() {
 /// `MockAsset::transfer_from` through host routing, so the arg list the guard
 /// parses is the one the host constructed.
 ///
-/// The guard is both `from` and spender (issue #10) and is deliberately *not*
-/// an allowlisted recipient: if the parser read the recipient from args[1]
-/// instead of args[2], the admitted case below would block with
+/// The guard is the spender at args[0] (SEP-41, issue #10) and `from` is a
+/// different allowance holder at args[1]. The guard is deliberately *not* an
+/// allowlisted recipient: if the parser read the recipient from args[0] or
+/// args[1] instead of args[2], the admitted case below would block with
 /// `recipient_not_allowed`.
 #[test]
 fn transfer_from_host_routed_admits_under_caps_and_blocks_over_cap() {
     let mut h = Harness::new();
     let recv = h.recv.clone();
+    let from = h.other.clone();
+    h.mint_asset(&from, 200);
     let mut p = h.base_policy();
     p.per_tx_cap = 100;
     p.window_cap = 1_000;
     h.install_policy(&p);
     h.set_time(1_000);
 
-    // Under both caps, allowlisted recipient (args[2]), spender not allowlisted.
-    h.transfer_from(&recv, 40);
+    // Under both caps, allowlisted recipient (args[2]), third-party holder not allowlisted.
+    h.transfer_from(&from, &recv, 40);
     assert!(
         h.emitted_allowed_auth(),
         "an authorized transfer_from under both caps must be admitted and emit allowed"
+    );
+    assert_eq!(
+        h.balance(&from),
+        160,
+        "the admitted transfer_from must move funds from the args[1] holder"
     );
     assert_eq!(
         h.stored_window().map(|window| window.total),
@@ -2876,7 +2884,7 @@ fn transfer_from_host_routed_admits_under_caps_and_blocks_over_cap() {
     );
 
     // Over the per-tx cap: blocked with the cap reason, window unchanged.
-    let reason = h.transfer_from_blocked_reason(&recv, 101);
+    let reason = h.transfer_from_blocked_reason(&from, &recv, 101);
     assert!(
         reason.contains("per_tx_cap_exceeded"),
         "expected per_tx_cap_exceeded for an over-cap transfer_from, got: {reason}"
@@ -8636,8 +8644,10 @@ fn transfer_from_with_a_non_self_spender_is_unknown_and_not_scored() {
     policy.window_cap = 100;
     h.install_policy(&policy);
 
-    let root = h.transfer_from_invocation(&h.guard, &h.other, &h.recv, 5);
-    let context = h.transfer_from_context(&h.guard, &h.other, &h.recv, 5);
+    // SEP-41 order: args[0] is the spender. Another party as spender is not
+    // this account's transfer, even when the guard is the holder `from`.
+    let root = h.transfer_from_invocation(&h.other, &h.guard, &h.recv, 5);
+    let context = h.transfer_from_context(&h.other, &h.guard, &h.recv, 5);
     let result = h.invoke_check_auth_context(&root, context);
 
     assert_eq!(result, Err(Ok(GuardError::UnknownContract)));
@@ -8649,14 +8659,14 @@ fn transfer_from_with_a_non_self_spender_is_unknown_and_not_scored() {
 }
 
 #[test]
-fn transfer_from_with_the_guard_as_spender_is_parsed_and_scored() {
+fn transfer_from_with_the_guard_as_spender_and_a_third_party_from_is_parsed_and_scored() {
     let mut h = Harness::new();
     let mut policy = h.base_policy();
     policy.window_cap = 100;
     h.install_policy(&policy);
 
-    let root = h.transfer_from_invocation(&h.guard, &h.guard, &h.recv, 5);
-    let context = h.transfer_from_context(&h.guard, &h.guard, &h.recv, 5);
+    let root = h.transfer_from_invocation(&h.guard, &h.other, &h.recv, 5);
+    let context = h.transfer_from_context(&h.guard, &h.other, &h.recv, 5);
     let result = h.invoke_check_auth_context(&root, context);
 
     assert_eq!(result, Ok(()));
@@ -9394,4 +9404,224 @@ fn signer_rotation_custom_account_enforced_boundary_scenario() {
     h.transfer(&recv, 25);
     assert_eq!(h.balance(&recv), 55);
     assert_eq!(h.status().window_remaining, Some(45));
+}
+
+fn build_combined_footprint_policy(env: &Env, per_list: usize) -> PolicyConfig {
+    let mut assets = soroban_sdk::Vec::new(env);
+    let mut asset_caps = soroban_sdk::Vec::new(env);
+    for _ in 0..per_list {
+        let asset = Address::generate(env);
+        assets.push_back(asset.clone());
+        asset_caps.push_back(AssetCap {
+            asset,
+            per_tx_cap: 1_000,
+            paused: false,
+        });
+    }
+
+    let mut protocols = soroban_sdk::Vec::new(env);
+    for _ in 0..per_list {
+        protocols.push_back(ProtocolRule {
+            contract: Address::generate(env),
+            fns: None,
+            paused: false,
+        });
+    }
+
+    let mut recipients = soroban_sdk::Vec::new(env);
+    let mut blocked_recipients = soroban_sdk::Vec::new(env);
+    let mut recipient_window_caps = soroban_sdk::Vec::new(env);
+    for _ in 0..per_list {
+        let recip = Address::generate(env);
+        recipients.push_back(recip.clone());
+        blocked_recipients.push_back(Address::generate(env));
+        recipient_window_caps.push_back(RecipientCap {
+            recipient: recip,
+            cap: 10_000,
+        });
+    }
+
+    PolicyConfig {
+        per_tx_cap: 1_000,
+        window_secs: 86_400,
+        window_cap: 10_000,
+        assets,
+        protocols,
+        recipients,
+        recipient_window_caps,
+        blocked_recipients,
+        asset_caps,
+        allow_any_recipient: false,
+        active_from: 0,
+        active_until: 0,
+        paused: false,
+        dms_grace_secs: 3_600,
+        protocol_calls_per_window: 100,
+    }
+}
+
+#[derive(Debug)]
+struct FootprintMeters {
+    instructions: i64,
+    mem_bytes: i64,
+    write_bytes: i32,
+    memory_read_entries: i32,
+    disk_read_entries: i32,
+    write_entries: i32,
+}
+
+fn invoke_transfer_auth_resources(
+    h: &mut Harness,
+    asset: &Address,
+    recipient: &Address,
+    amount: i128,
+) -> (Result<(), Result<GuardError, InvokeError>>, FootprintMeters) {
+    let guard = h.guard.clone();
+    let args_std = std::vec![
+        guard.clone().into_val(&h.env),
+        recipient.clone().into_val(&h.env),
+        amount.into_val(&h.env),
+    ];
+    let root = h.invocation(asset, "transfer", args_std);
+    let ctx = Context::Contract(ContractContext {
+        contract: asset.clone(),
+        fn_name: Symbol::new(&h.env, "transfer"),
+        args: vec![
+            &h.env,
+            guard.into_val(&h.env),
+            recipient.clone().into_val(&h.env),
+            amount.into_val(&h.env),
+        ],
+    });
+    let outcome = h.invoke_check_auth_context(&root, ctx);
+    let res = h
+        .env
+        .host()
+        .get_detailed_last_invocation_resources()
+        .expect("__check_auth invocation is metered")
+        .resources;
+    (
+        outcome,
+        FootprintMeters {
+            instructions: res.instructions,
+            mem_bytes: res.mem_bytes,
+            write_bytes: res.write_bytes,
+            memory_read_entries: res.memory_read_entries,
+            disk_read_entries: res.disk_read_entries,
+            write_entries: res.write_entries,
+        },
+    )
+}
+
+#[test]
+fn worst_case_policy_footprint_stays_within_soroban_limits() {
+    // Issue #556: measure and assert the maximum supported combined policy
+    // footprint in a host-routed `__check_auth` test.
+    //
+    // Each individual list is capped at 256 (`MAX_POLICY_ASSETS`,
+    // `MAX_POLICY_PROTOCOLS`, `MAX_RECIPIENT_ENTRIES`, `MAX_ASSET_CAP_ENTRIES`),
+    // which fits Soroban limits when 1-2 lists are full. However, filling all
+    // six lists simultaneously to 256 (1,536 entries) serializes to a
+    // 119,404-byte `ContractData` entry, exceeding Soroban's 65,536-byte
+    // persistent entry limit and the 100M CPU `set_policy` budget.
+    //
+    // At 128 entries per list across all 6 lists simultaneously (768 total
+    // entries), both `set_policy` (87.57M CPU, 60,528 write bytes) and
+    // host-routed `__check_auth` (~2.15M CPU) stay within Soroban limits.
+    const SOROBAN_CPU_LIMIT: i64 = 100_000_000;
+    const SOROBAN_MEM_LIMIT: i64 = 41_943_040; // 40 MiB
+    const SOROBAN_ENTRY_BYTES_LIMIT: i32 = 65_536; // 64 KiB
+    const MAX_COMBINED_ENTRIES_PER_LIST: usize = 128;
+
+    let mut h = Harness::new();
+    h.set_time(1_000);
+    let max_policy = build_combined_footprint_policy(&h.env, MAX_COMBINED_ENTRIES_PER_LIST);
+    let last_asset = max_policy.assets.last().expect("128 assets present");
+    let last_recip = max_policy
+        .recipients
+        .last()
+        .expect("128 recipients present");
+
+    h.install_policy(&max_policy);
+    let install_res = h
+        .env
+        .host()
+        .get_detailed_last_invocation_resources()
+        .expect("set_policy invocation is metered")
+        .resources;
+    std::println!(
+        "max_policy_footprint set_policy (N={MAX_COMBINED_ENTRIES_PER_LIST}): instructions={} mem_bytes={} write_bytes={} mem_read_entries={} disk_read_entries={} write_entries={}",
+        install_res.instructions,
+        install_res.mem_bytes,
+        install_res.write_bytes,
+        install_res.memory_read_entries,
+        install_res.disk_read_entries,
+        install_res.write_entries,
+    );
+    assert_eq!(
+        PolicyEngineClient::new(&h.env, &h.guard).policy(),
+        Some(max_policy)
+    );
+
+    // Target the last asset and last recipient so every list scan reaches the end.
+    let (allow_outcome, allow_res) =
+        invoke_transfer_auth_resources(&mut h, &last_asset, &last_recip, 100);
+    assert_eq!(
+        allow_outcome,
+        Ok(()),
+        "maximum policy must admit valid transfer"
+    );
+
+    // Denied path: unlisted recipient sweeps full blocked_recipients and recipients.
+    let stranger = Address::generate(&h.env);
+    let (deny_outcome, deny_res) =
+        invoke_transfer_auth_resources(&mut h, &last_asset, &stranger, 100);
+    assert_eq!(
+        deny_outcome,
+        Err(Ok(GuardError::RecipientNotAllowed)),
+        "unlisted recipient must be denied under maximum policy"
+    );
+
+    std::println!(
+        "max_policy_footprint set_policy: instructions={} mem_bytes={} write_bytes={} mem_read_entries={} disk_read_entries={} write_entries={}",
+        install_res.instructions,
+        install_res.mem_bytes,
+        install_res.write_bytes,
+        install_res.memory_read_entries,
+        install_res.disk_read_entries,
+        install_res.write_entries,
+    );
+    std::println!(
+        "max_policy_footprint check_auth_allow: instructions={} mem_bytes={} write_bytes={} mem_read_entries={} disk_read_entries={} write_entries={}",
+        allow_res.instructions,
+        allow_res.mem_bytes,
+        allow_res.write_bytes,
+        allow_res.memory_read_entries,
+        allow_res.disk_read_entries,
+        allow_res.write_entries,
+    );
+    std::println!(
+        "max_policy_footprint check_auth_deny: instructions={} mem_bytes={} write_bytes={} mem_read_entries={} disk_read_entries={} write_entries={}",
+        deny_res.instructions,
+        deny_res.mem_bytes,
+        deny_res.write_bytes,
+        deny_res.memory_read_entries,
+        deny_res.disk_read_entries,
+        deny_res.write_entries,
+    );
+
+    assert!(
+        install_res.instructions <= SOROBAN_CPU_LIMIT
+            && install_res.mem_bytes <= SOROBAN_MEM_LIMIT
+            && install_res.write_bytes <= SOROBAN_ENTRY_BYTES_LIMIT,
+        "set_policy at maximum supported combined footprint exceeded Soroban limits: {install_res:?}"
+    );
+    assert!(
+        allow_res.instructions <= SOROBAN_CPU_LIMIT && allow_res.mem_bytes <= SOROBAN_MEM_LIMIT,
+        "__check_auth allow at maximum supported combined footprint exceeded Soroban limits: {allow_res:?}"
+    );
+    assert!(
+        deny_res.instructions <= SOROBAN_CPU_LIMIT && deny_res.mem_bytes <= SOROBAN_MEM_LIMIT,
+        "__check_auth deny at maximum supported combined footprint exceeded Soroban limits: {deny_res:?}"
+    );
 }
